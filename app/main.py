@@ -10,17 +10,24 @@ coalesce into the current version instead of spamming rows.
 """
 from __future__ import annotations
 
+import hmac
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
+from uuid import UUID
 
 import asyncpg
-from fastapi import Depends, FastAPI, HTTPException, Header
+from fastapi import Depends, FastAPI, HTTPException, Header, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 DATABASE_URL = os.environ["ODYSSEY_DATABASE_URL"]
-API_TOKEN = os.environ["ODYSSEY_API_TOKEN"]
+API_TOKEN = os.environ["ODYSSEY_API_TOKEN"].strip()
+# An empty or placeholder token would make "Authorization: Bearer " (or the
+# value published in .env.example) a valid credential. Refuse to start instead.
+if len(API_TOKEN) < 24 or API_TOKEN.upper().startswith("CHANGE_ME"):
+    raise RuntimeError("ODYSSEY_API_TOKEN is unset, a placeholder, or shorter than 24 characters")
 COALESCE_WINDOW_SECONDS = int(os.environ.get("ODYSSEY_COALESCE_WINDOW", "120"))
 
 pool: Optional[asyncpg.Pool] = None
@@ -41,8 +48,21 @@ app = FastAPI(title="Odyssey Sync API", version="1.0.0", lifespan=lifespan)
 async def require_auth(authorization: str = Header(default="")):
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "missing bearer token")
-    if authorization.removeprefix("Bearer ").strip() != API_TOKEN:
+    supplied = authorization.removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(supplied.encode(), API_TOKEN.encode()):
         raise HTTPException(403, "invalid token")
+
+
+# Constraint problems are client errors, not 500s (e.g. a sheet whose group
+# does not exist, or a group whose parent does not exist).
+@app.exception_handler(asyncpg.ForeignKeyViolationError)
+async def _fk_violation(request: Request, exc: asyncpg.ForeignKeyViolationError):
+    return JSONResponse(status_code=409, content={"detail": "referenced group does not exist"})
+
+
+@app.exception_handler(asyncpg.DataError)
+async def _bad_data(request: Request, exc: asyncpg.DataError):
+    return JSONResponse(status_code=422, content={"detail": "invalid value"})
 
 
 # ------------------------------------------------------------------- models
@@ -115,7 +135,7 @@ async def get_library():
 
 
 @app.put("/v1/groups/{group_id}", dependencies=[Depends(require_auth)])
-async def upsert_group(group_id: str, payload: GroupIn):
+async def upsert_group(group_id: UUID, payload: GroupIn):
     async with pool.acquire() as c:
         row = await c.fetchrow(
             "insert into groups (id, name, position, parent_id) values ($1, $2, $3, $4) "
@@ -131,15 +151,16 @@ async def upsert_group(group_id: str, payload: GroupIn):
 
 
 @app.delete("/v1/groups/{group_id}", dependencies=[Depends(require_auth)])
-async def delete_group(group_id: str):
+async def delete_group(group_id: UUID):
     async with pool.acquire() as c:
-        await c.execute("update groups set deleted_at = now() where id = $1", group_id)
-        await c.execute("update sheets set deleted_at = now() where group_id = $1", group_id)
+        async with c.transaction():
+            await c.execute("update groups set deleted_at = now() where id = $1", group_id)
+            await c.execute("update sheets set deleted_at = now() where group_id = $1", group_id)
     return {"ok": True}
 
 
 @app.put("/v1/sheets/{sheet_id}", dependencies=[Depends(require_auth)])
-async def upsert_sheet(sheet_id: str, payload: SheetIn):
+async def upsert_sheet(sheet_id: UUID, payload: SheetIn):
     words, chars = _counts(payload.body)
     async with pool.acquire() as c:
         async with c.transaction():
@@ -182,14 +203,14 @@ async def upsert_sheet(sheet_id: str, payload: SheetIn):
 
 
 @app.delete("/v1/sheets/{sheet_id}", dependencies=[Depends(require_auth)])
-async def delete_sheet(sheet_id: str):
+async def delete_sheet(sheet_id: UUID):
     async with pool.acquire() as c:
         await c.execute("update sheets set deleted_at = now() where id = $1", sheet_id)
     return {"ok": True}
 
 
 @app.get("/v1/sheets/{sheet_id}/versions", dependencies=[Depends(require_auth)])
-async def list_versions(sheet_id: str):
+async def list_versions(sheet_id: UUID):
     async with pool.acquire() as c:
         rows = await c.fetch(
             "select version, word_count, char_count, device, created_at, updated_at "
@@ -202,7 +223,7 @@ async def list_versions(sheet_id: str):
 
 
 @app.get("/v1/sheets/{sheet_id}/versions/{version}", dependencies=[Depends(require_auth)])
-async def get_version(sheet_id: str, version: int):
+async def get_version(sheet_id: UUID, version: int):
     async with pool.acquire() as c:
         r = await c.fetchrow(
             "select version, body, word_count, char_count, created_at, updated_at "
@@ -215,7 +236,7 @@ async def get_version(sheet_id: str, version: int):
 
 
 @app.post("/v1/sheets/{sheet_id}/restore/{version}", dependencies=[Depends(require_auth)])
-async def restore_version(sheet_id: str, version: int, device: Optional[str] = None):
+async def restore_version(sheet_id: UUID, version: int, device: Optional[str] = None):
     async with pool.acquire() as c:
         async with c.transaction():
             src = await c.fetchrow(
@@ -225,7 +246,7 @@ async def restore_version(sheet_id: str, version: int, device: Optional[str] = N
             words, chars = _counts(src["body"])
             await c.execute("update sheets set body = $1, updated_at = now() where id = $2",
                             src["body"], sheet_id)
-            newv = (await c.fetchval("select max(version) from sheet_versions where sheet_id = $1", sheet_id)) + 1
+            newv = ((await c.fetchval("select max(version) from sheet_versions where sheet_id = $1", sheet_id)) or 0) + 1
             await c.execute(
                 "insert into sheet_versions (sheet_id, version, body, word_count, char_count, device) "
                 "values ($1,$2,$3,$4,$5,$6)",
@@ -251,7 +272,7 @@ async def get_goals():
 
 
 @app.put("/v1/goals/{target_id}", dependencies=[Depends(require_auth)])
-async def upsert_goal(target_id: str, payload: GoalIn):
+async def upsert_goal(target_id: UUID, payload: GoalIn):
     updated = payload.updated_at or datetime.now(timezone.utc)
     async with pool.acquire() as c:
         row = await c.fetchrow(
@@ -273,7 +294,7 @@ async def upsert_goal(target_id: str, payload: GoalIn):
 
 
 @app.delete("/v1/goals/{target_id}", dependencies=[Depends(require_auth)])
-async def delete_goal(target_id: str):
+async def delete_goal(target_id: UUID):
     async with pool.acquire() as c:
         await c.execute("update goals set deleted_at = now() where target_id = $1", target_id)
     return {"ok": True}
